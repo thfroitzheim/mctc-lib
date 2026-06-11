@@ -56,7 +56,7 @@ module mctc_ncoord_erf
 contains
 
 
-   subroutine new_erf_ncoord(self, mol, kcn, cutoff, rcov, cut, norm_exp)
+   subroutine new_erf_ncoord(self, mol, kcn, cutoff, rcov, cut, norm_exp, rscale_pair)
       !> Coordination number container
       type(erf_ncoord_type), intent(out) :: self
       !> Molecular structure data
@@ -71,6 +71,8 @@ contains
       real(wp), intent(in), optional :: cut
       !> Exponent of the distance normalization
       real(wp), intent(in), optional :: norm_exp
+      !> Optional pairwise scaling of the covalent radii
+      real(wp), intent(in), optional :: rscale_pair(:, :)
 
       if(present(kcn)) then
          self%kcn = kcn
@@ -82,6 +84,13 @@ contains
          self%cutoff = cutoff
       else
          self%cutoff = default_cutoff
+      end if
+
+      allocate(self%rscale_pair(mol%nid, mol%nid))
+      if (present(rscale_pair)) then
+         self%rscale_pair(:, :) = rscale_pair
+      else
+         self%rscale_pair(:, :) = 1.0_wp
       end if
 
       self%directed_factor = 1.0_wp
@@ -145,6 +154,7 @@ contains
       do jzp = 1, mol%nid
          do izp = 1, mol%nid
             rc = self%rcov(izp) + self%rcov(jzp)
+            if (allocated(self%rscale_pair)) rc = self%rscale_pair(izp, jzp) * rc
             self%rc_mat(izp, jzp) = rc
             if (rc > 0.0_wp) then
                self%inv_rcn_mat(izp, jzp) = 1.0_wp / rc**self%norm_exp
