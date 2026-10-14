@@ -154,7 +154,7 @@ contains
 
       real(wp) :: rc, inv_r, inv_r2, krc, expterm, cf, tmp, count
 
-      rc = self%rcov(izp) + self%rcov(jzp)
+      rc = self%rscale_pair(izp, jzp) * (self%rcov(izp) + self%rcov(jzp))
       inv_r = 1.0_wp / r
       inv_r2 = inv_r * inv_r
       krc = self%kcn * rc
