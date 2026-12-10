@@ -56,6 +56,10 @@ module mctc_ncoord_type
       procedure :: add_coordination_number_derivs
       !> Add CN derivative of an arbitrary function using the CSR list
       procedure :: add_coordination_number_derivs_list
+      !> Add CN derivative of several arbitrary functions
+      procedure :: add_coordination_number_derivs_multi
+      !> Add CN derivative of several arbitrary functions using the CSR list
+      procedure :: add_coordination_number_derivs_multi_list
       !> Add dE/dCN contracted with the Cartesian CN Hessian
       procedure :: add_coordination_number_hessian
       !> Add dE/dCN contracted with the Cartesian CN Hessian using the CSR list
@@ -783,6 +787,304 @@ contains
       !$omp end parallel
 
    end subroutine add_coordination_number_derivs_list
+
+   !> Adds coordination number derivatives to several gradients and stress tensors
+   subroutine add_coordination_number_derivs_multi(self, mol, trans, dEdcn, gradient, &
+      & sigma)
+
+      !> Coordination number container
+      class(ncoord_type), intent(in) :: self
+
+      !> Molecular structure data
+      type(structure_type), intent(in) :: mol
+
+      !> Lattice points
+      real(wp), intent(in) :: trans(:, :)
+
+      !> Derivative of expression with respect to the coordination number for each vector
+      real(wp), intent(in) :: dEdcn(:, :)
+
+      !> Derivative of the CN with respect to the Cartesian coordinates for each vector
+      real(wp), intent(inout) :: gradient(:, :, :)
+
+      !> Derivative of the CN with respect to strain deformations for each vector
+      real(wp), intent(inout) :: sigma(:, :, :)
+
+      integer :: iat, jat, izp, jzp, itr, ivec, nvec, ic
+      real(wp) :: r2, r1, rij(3), countd(3), cutoff2, den
+      real(wp) :: countdsum(3), dssum(3, 3)
+
+      real(wp), allocatable :: cn(:), damp(:), dEdcn_t(:, :)
+      real(wp), allocatable :: dcndr_diag(:, :), dcndL(:, :, :), gradient_t(:, :, :)
+
+      ! Thread-private arrays for reduction
+      real(wp), allocatable :: dcndr_diag_local(:, :), dcndL_local(:, :, :)
+      real(wp), allocatable :: gradient_t_local(:, :, :)
+
+      cutoff2 = self%cutoff**2
+      nvec = size(dEdcn, 2)
+
+      allocate(damp(mol%nat), source=1.0_wp)
+      if (self%cut > 0.0_wp) then
+         allocate(cn(mol%nat), source=0.0_wp)
+         call ncoord(self, mol, trans, cn)
+         damp(:) = dlog_cn_cut(cn, self%cut)
+      end if
+
+      ! Damped derivatives with the vector index running fastest
+      allocate(dEdcn_t(nvec, mol%nat))
+      do iat = 1, mol%nat
+         dEdcn_t(:, iat) = dEdcn(iat, :) * damp(iat)
+      end do
+
+      allocate(dcndr_diag(3, mol%nat), dcndL(3, 3, mol%nat), source=0.0_wp)
+      allocate(gradient_t(nvec, 3, mol%nat), source=0.0_wp)
+
+      !$omp parallel default(none) &
+      !$omp shared(self, mol, trans, cutoff2, nvec, dEdcn, damp, dEdcn_t) &
+      !$omp shared(gradient, sigma, dcndr_diag, dcndL, gradient_t) &
+      !$omp private(iat, jat, itr, izp, jzp, r2, rij, r1, countd, den, ivec, ic) &
+      !$omp private(countdsum, dssum, dcndr_diag_local, dcndL_local) &
+      !$omp private(gradient_t_local)
+
+      allocate(dcndr_diag_local(3, mol%nat), dcndL_local(3, 3, mol%nat), source=0.0_wp)
+      allocate(gradient_t_local(nvec, 3, mol%nat), source=0.0_wp)
+
+      !$omp do schedule(runtime)
+      do iat = 1, mol%nat
+         izp = mol%id(iat)
+
+         do jat = 1, iat
+            jzp = mol%id(jat)
+            den = self%get_en_factor(izp, jzp)
+
+            ! Sum the pair contribution over all lattice images
+            countdsum(:) = 0.0_wp
+            dssum(:, :) = 0.0_wp
+            do itr = 1, size(trans, dim=2)
+               rij = mol%xyz(:, iat) - (mol%xyz(:, jat) + trans(:, itr))
+               r2 = sum(rij**2)
+               if (r2 > cutoff2 .or. r2 < 1.0e-12_wp) cycle
+               r1 = sqrt(r2)
+
+               countd = (den * self%ncoord_dcount(izp, jzp, r1) / r1) * rij
+
+               countdsum(:) = countdsum + countd
+               dssum(:, :) = dssum + outerprod(rij, countd)
+            end do
+
+            ! Strain derivative of the CN of the central atom
+            dcndL_local(:, :, iat) = dcndL_local(:, :, iat) + dssum
+
+            ! Self-images neither contribute to the Cartesian derivative
+            ! nor to the CN of a separate neighbouring atom
+            if (iat == jat) cycle
+
+            ! Strain derivative of the CN of the neighbouring atom
+            dcndL_local(:, :, jat) = dcndL_local(:, :, jat) &
+               & + self%directed_factor * dssum
+
+            ! Derivative of the CN of each atom with respect to its own position
+            dcndr_diag_local(:, iat) = dcndr_diag_local(:, iat) + countdsum
+            dcndr_diag_local(:, jat) = dcndr_diag_local(:, jat) &
+               & - self%directed_factor * countdsum
+
+            ! Derivative of the CN of each atom with respect to its partner's position
+            do ic = 1, 3
+               gradient_t_local(:, ic, iat) = gradient_t_local(:, ic, iat) &
+                  & + self%directed_factor * countdsum(ic) * dEdcn_t(:, jat)
+               gradient_t_local(:, ic, jat) = gradient_t_local(:, ic, jat) &
+                  & - countdsum(ic) * dEdcn_t(:, iat)
+            end do
+         end do
+      end do
+      !$omp end do
+
+      !$omp critical (add_coordination_number_derivs_multi_)
+      dcndr_diag(:, :) = dcndr_diag(:, :) + dcndr_diag_local(:, :)
+      dcndL(:, :, :) = dcndL(:, :, :) + dcndL_local(:, :, :)
+      gradient_t(:, :, :) = gradient_t(:, :, :) + gradient_t_local(:, :, :)
+      !$omp end critical (add_coordination_number_derivs_multi_)
+
+      deallocate(dcndr_diag_local, dcndL_local, gradient_t_local)
+      !$omp barrier
+
+      ! Contract the atom-resolved CN derivatives with each vector
+      !$omp do schedule(runtime)
+      do ivec = 1, nvec
+         do iat = 1, mol%nat
+            gradient(:, iat, ivec) = gradient(:, iat, ivec) + gradient_t(ivec, :, iat) &
+               & + dcndr_diag(:, iat) * dEdcn(iat, ivec) * damp(iat)
+            sigma(:, :, ivec) = sigma(:, :, ivec) &
+               & + dcndL(:, :, iat) * dEdcn(iat, ivec) * damp(iat)
+         end do
+      end do
+      !$omp end do
+      !$omp end parallel
+   end subroutine add_coordination_number_derivs_multi
+
+   !> Adds coordination number derivatives of several functions using a CSR neighbour list
+   !>
+   !> The pair contributions are summed over all lattice images and collected
+   !> in atom-resolved CN derivatives before they are contracted with each vector.
+   subroutine add_coordination_number_derivs_multi_list(self, mol, trans, dEdcn, &
+      & gradient, sigma, list)
+
+      !> Coordination number container
+      class(ncoord_type), intent(in) :: self
+
+      !> Molecular structure data
+      type(structure_type), intent(in) :: mol
+
+      !> Lattice points
+      real(wp), intent(in) :: trans(:, :)
+
+      !> Derivative of the expression with respect to the coordination number
+      !> for each vector
+      real(wp), intent(in) :: dEdcn(:, :)
+
+      !> Derivative of the CN with respect to the Cartesian coordinates for each vector
+      real(wp), intent(inout) :: gradient(:, :, :)
+
+      !> Derivative of the CN with respect to strain deformations for each vector
+      real(wp), intent(inout) :: sigma(:, :, :)
+
+      !> CSR list for neighbourlist-based CN evaluation
+      type(csr_list), intent(in) :: list
+
+      integer :: iat, jat, izp, jzp, itr, itrst, itrfin, ivec, nvec, ic
+      integer(i8) :: kat
+      logical :: trlist, half
+      real(wp) :: r2, r1, rij(3), countd(3), cutoff2, den
+      real(wp) :: countdsum(3), dssum(3, 3)
+      real(wp), allocatable :: cn(:), lattr(:, :), damp(:), dEdcn_t(:, :)
+      real(wp), allocatable :: dcndr_diag(:, :), dcndL(:, :, :), gradient_t(:, :, :)
+
+      ! Thread-private arrays for reduction
+      real(wp), allocatable :: dcndr_diag_local(:, :), dcndL_local(:, :, :)
+      real(wp), allocatable :: gradient_t_local(:, :, :)
+
+      cutoff2 = self%cutoff**2
+      trlist = allocated(list%nltr)
+      half = .not. list%complete
+      nvec = size(dEdcn, 2)
+
+      allocate(damp(mol%nat), source=1.0_wp)
+      if (self%cut > 0.0_wp) then
+         allocate(cn(mol%nat), source=0.0_wp)
+         call ncoord_list(self, mol, trans, cn, list)
+         damp(:) = dlog_cn_cut(cn, self%cut)
+      end if
+
+      if (trlist) then
+         lattr = list%trans
+      else
+         lattr = trans
+      end if
+
+      ! Damped derivatives with the vector index running fastest
+      allocate(dEdcn_t(nvec, mol%nat))
+      do iat = 1, mol%nat
+         dEdcn_t(:, iat) = dEdcn(iat, :) * damp(iat)
+      end do
+
+      allocate(dcndr_diag(3, mol%nat), dcndL(3, 3, mol%nat), source=0.0_wp)
+      allocate(gradient_t(nvec, 3, mol%nat), source=0.0_wp)
+
+      !$omp parallel default(none) &
+      !$omp shared(self, mol, list, lattr, cutoff2, nvec, dEdcn, damp, dEdcn_t) &
+      !$omp shared(trlist, half, gradient, sigma, dcndr_diag, dcndL, gradient_t) &
+      !$omp private(iat, jat, kat, itr, itrst, itrfin, izp, jzp, r2, rij, r1) &
+      !$omp private(countd, den, countdsum, dssum, ivec, ic) &
+      !$omp private(dcndr_diag_local, dcndL_local, gradient_t_local)
+      allocate(dcndr_diag_local(3, mol%nat), dcndL_local(3, 3, mol%nat), source=0.0_wp)
+      allocate(gradient_t_local(nvec, 3, mol%nat), source=0.0_wp)
+      !$omp do schedule(runtime)
+      do iat = 1, mol%nat
+         izp = mol%id(iat)
+
+         do kat = list%inl(iat), list%inl(iat + 1) - 1
+            jat = list%nlat(kat)
+            jzp = mol%id(jat)
+            den = self%get_en_factor(izp, jzp)
+
+            itrst = 1
+            itrfin = size(lattr, dim=2)
+            if (trlist) then
+               itrst = list%nltr(kat)
+               itrfin = itrst
+            end if
+
+            ! Sum the pair contribution over all lattice images
+            countdsum(:) = 0.0_wp
+            dssum(:, :) = 0.0_wp
+            do itr = itrst, itrfin
+               rij = mol%xyz(:, iat) - (mol%xyz(:, jat) + lattr(:, itr))
+               r2 = sum(rij**2)
+               if (r2 > cutoff2 .or. r2 < 1.0e-12_wp) cycle
+               r1 = sqrt(r2)
+
+               countd = (den * self%ncoord_dcount(izp, jzp, r1) / r1) * rij
+
+               countdsum(:) = countdsum + countd
+               dssum(:, :) = dssum + outerprod(rij, countd)
+            end do
+
+            ! Strain derivative of the CN of the central atom
+            dcndL_local(:, :, iat) = dcndL_local(:, :, iat) + dssum
+
+            ! Self-images neither contribute to the Cartesian derivative
+            ! nor to the CN of a separate neighbouring atom
+            if (iat == jat) cycle
+
+            ! Derivative of the CN of each atom with respect to its own position
+            dcndr_diag_local(:, iat) = dcndr_diag_local(:, iat) + countdsum
+
+            ! Derivative of the CN of each atom with respect to its partner's position
+            do ic = 1, 3
+               gradient_t_local(:, ic, iat) = gradient_t_local(:, ic, iat) &
+                  & + self%directed_factor * countdsum(ic) * dEdcn_t(:, jat)
+            end do
+
+            ! In the complete list the neighbouring atom has its own entry
+            if (.not. half) cycle
+
+            ! Strain derivative of the CN of the neighbouring atom
+            dcndL_local(:, :, jat) = dcndL_local(:, :, jat) &
+               & + self%directed_factor * dssum
+
+            dcndr_diag_local(:, jat) = dcndr_diag_local(:, jat) &
+               & - self%directed_factor * countdsum
+
+            do ic = 1, 3
+               gradient_t_local(:, ic, jat) = gradient_t_local(:, ic, jat) &
+                  & - countdsum(ic) * dEdcn_t(:, iat)
+            end do
+         end do
+      end do
+      !$omp end do
+      !$omp critical (add_coordination_number_derivs_multi_list_)
+      dcndr_diag(:, :) = dcndr_diag(:, :) + dcndr_diag_local(:, :)
+      dcndL(:, :, :) = dcndL(:, :, :) + dcndL_local(:, :, :)
+      gradient_t(:, :, :) = gradient_t(:, :, :) + gradient_t_local(:, :, :)
+      !$omp end critical (add_coordination_number_derivs_multi_list_)
+      deallocate(dcndr_diag_local, dcndL_local, gradient_t_local)
+      !$omp barrier
+
+      ! Contract the atom-resolved CN derivatives with each vector
+      !$omp do schedule(runtime)
+      do ivec = 1, nvec
+         do iat = 1, mol%nat
+            gradient(:, iat, ivec) = gradient(:, iat, ivec) + gradient_t(ivec, :, iat) &
+               & + dcndr_diag(:, iat) * dEdcn(iat, ivec) * damp(iat)
+            sigma(:, :, ivec) = sigma(:, :, ivec) &
+               & + dcndL(:, :, iat) * dEdcn(iat, ivec) * damp(iat)
+         end do
+      end do
+      !$omp end do
+      !$omp end parallel
+
+   end subroutine add_coordination_number_derivs_multi_list
 
    !> Add dE/dCN contracted with the Cartesian Hessian of the
    !> coordination numbers, including the smooth CN cutoff if enabled.

@@ -130,6 +130,9 @@ contains
       & new_unittest("dcndr-list-nacl_erf_en", test_dcndr_list_nacl_erf_en), &
       & new_unittest("derivs-list-x05_erf-cut", test_derivs_list_x05_erf_cut), &
       & new_unittest("hessian-list-feo2_dexp", test_hessian_list_feo2_dexp), &
+      & new_unittest("derivs-multi-mb04_erf_en", test_derivs_multi_mb04_erf_en), &
+      & new_unittest("derivs-multi-x04_exp-cut", test_derivs_multi_x04_exp_cut), &
+      & new_unittest("derivs-multi-x05_erf_en-cut", test_derivs_multi_x05_erf_en_cut), &
       & new_unittest("cn_unknown", test_cn_unknown, should_fail=.true.), &
       & new_unittest("cn_count_string_to_id", test_cn_count_string_to_id), &
       & new_unittest("cn_count_id_to_string", test_cn_count_id_to_string), &
@@ -483,6 +486,108 @@ contains
       end if
 
    end subroutine test_derivs_list_gen
+
+   !> Compare the multi-vector CN gradient and strain from the dense and list based
+   !> evaluation against single-vector calls
+   subroutine test_derivs_multi_gen(error, mol, ncoord)
+
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      !> Molecular structure data
+      type(structure_type), intent(in) :: mol
+
+      !> Coordination number type
+      class(ncoord_type), intent(in) :: ncoord
+
+      integer, parameter :: nvec = 3
+      integer :: iat, ivec
+      type(csr_list) :: list
+      real(wp) :: sigma(3, 3, nvec), sigmam(3, 3, nvec)
+      real(wp), allocatable :: dEdcn(:, :), gradient(:, :, :), gradm(:, :, :)
+      real(wp), allocatable :: lattr(:, :)
+
+      allocate(dEdcn(mol%nat, nvec), gradient(3, mol%nat, nvec), &
+         & gradm(3, mol%nat, nvec))
+      do ivec = 1, nvec
+         do iat = 1, mol%nat
+            dEdcn(iat, ivec) = 0.125_wp*real(iat, wp) - 0.375_wp*real(ivec, wp) &
+               & + 0.05_wp*real(mod(iat*ivec, 5), wp)
+         end do
+      end do
+
+      call get_lattice_points(mol%periodic, mol%lattice, ncoord%cutoff, lattr, error)
+      if (allocated(error)) return
+
+      gradient(:, :, :) = 0.0_wp
+      sigma(:, :, :) = 0.0_wp
+      do ivec = 1, nvec
+         call ncoord%add_coordination_number_derivs(mol, lattr, dEdcn(:, ivec), &
+            & gradient(:, :, ivec), sigma(:, :, ivec))
+      end do
+
+      gradm(:, :, :) = 0.0_wp
+      sigmam(:, :, :) = 0.0_wp
+      call ncoord%add_coordination_number_derivs_multi(mol, lattr, dEdcn, &
+         & gradm, sigmam)
+
+      if (any(abs(gradm - gradient) > thr*max(1.0_wp, maxval(abs(gradient))))) then
+         call test_failed(error, "Multi-vector CN gradient does not match")
+         print "(a,es21.14)", "Max deviation: ", maxval(abs(gradm - gradient))
+         return
+      end if
+
+      if (any(abs(sigmam - sigma) > thr*max(1.0_wp, maxval(abs(sigma))))) then
+         call test_failed(error, "Multi-vector CN strain derivative does not match")
+         print "(a,es21.14)", "Max deviation: ", maxval(abs(sigmam - sigma))
+         return
+      end if
+
+      call new_csr_list(list, mol, error, cutoff=ncoord%cutoff, complete=.false.)
+      if (allocated(error)) return
+
+      gradm(:, :, :) = 0.0_wp
+      sigmam(:, :, :) = 0.0_wp
+      call ncoord%add_coordination_number_derivs_multi_list(mol, lattr, dEdcn, &
+         & gradm, sigmam, list)
+
+      if (any(abs(gradm - gradient) > thr*max(1.0_wp, maxval(abs(gradient))))) then
+         call test_failed(error, "Multi-vector CN gradient from the "// &
+            & "upper-triangular list does not match")
+         print "(a,es21.14)", "Max deviation: ", maxval(abs(gradm - gradient))
+         return
+      end if
+
+      if (any(abs(sigmam - sigma) > thr*max(1.0_wp, maxval(abs(sigma))))) then
+         call test_failed(error, "Multi-vector CN strain derivative from the "// &
+            & "upper-triangular list does not match")
+         print "(a,es21.14)", "Max deviation: ", maxval(abs(sigmam - sigma))
+         return
+      end if
+
+      call new_csr_list(list, mol, error, cutoff=ncoord%cutoff, complete=.true.)
+      if (allocated(error)) return
+
+      gradm(:, :, :) = 0.0_wp
+      sigmam(:, :, :) = 0.0_wp
+      call ncoord%add_coordination_number_derivs_multi_list(mol, lattr, dEdcn, &
+         & gradm, sigmam, list)
+
+      if (any(abs(gradm - gradient) > thr*max(1.0_wp, maxval(abs(gradient))))) then
+         call test_failed(error, "Multi-vector CN gradient from the "// &
+            & "complete list does not match")
+         print "(a,es21.14)", "Max deviation: ", maxval(abs(gradm - gradient))
+         return
+      end if
+
+      if (any(abs(sigmam - sigma) > thr*max(1.0_wp, maxval(abs(sigma))))) then
+         call test_failed(error, "Multi-vector CN strain derivative from the "// &
+            & "complete list does not match")
+         print "(a,es21.14)", "Max deviation: ", maxval(abs(sigmam - sigma))
+         return
+      end if
+
+   end subroutine test_derivs_multi_gen
 
    !> Compare the list based CN Hessian against the dense evaluation
    subroutine test_hessian_list_gen(error, mol, ncoord)
@@ -2718,6 +2823,51 @@ contains
       call test_derivs_list_gen(error, mol, ncoord)
 
    end subroutine test_derivs_list_x04_exp_cut
+
+
+   subroutine test_derivs_multi_mb04_erf_en(error)
+
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      type(structure_type) :: mol
+      type(erf_en_ncoord_type) :: ncoord
+
+      call get_structure(mol, "mindless04")
+      call new_erf_en_ncoord(ncoord, mol, cutoff=30.0_wp)
+      call test_derivs_multi_gen(error, mol, ncoord)
+
+   end subroutine test_derivs_multi_mb04_erf_en
+
+
+   subroutine test_derivs_multi_x04_exp_cut(error)
+
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      type(structure_type) :: mol
+      type(exp_ncoord_type) :: ncoord
+
+      call get_structure(mol, "x04")
+      call new_exp_ncoord(ncoord, mol, cutoff=30.0_wp, cut=2.5_wp)
+      call test_derivs_multi_gen(error, mol, ncoord)
+
+   end subroutine test_derivs_multi_x04_exp_cut
+
+
+   subroutine test_derivs_multi_x05_erf_en_cut(error)
+
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      type(structure_type) :: mol
+      type(erf_en_ncoord_type) :: ncoord
+
+      call get_structure(mol, "x05")
+      call new_erf_en_ncoord(ncoord, mol, cutoff=30.0_wp, cut=2.5_wp)
+      call test_derivs_multi_gen(error, mol, ncoord)
+
+   end subroutine test_derivs_multi_x05_erf_en_cut
 
 
    subroutine test_hessian_list_mb04_erf_en(error)
